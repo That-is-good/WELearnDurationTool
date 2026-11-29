@@ -1324,6 +1324,12 @@ class App:
         self.btn_refetch = ttk.Button(r5, text="重抓 SCO", command=self.on_refetch_scos)
         self.btn_refetch.pack(side="left", padx=4)
 
+        acc_frm = ttk.Frame(tab_time); acc_frm.pack(fill="x", pady=(8, 0))
+        ttk.Label(acc_frm, text="多账号 Cookie（每行一个，留空则用上方 Cookie；账号之间并发，账号内部串行）",
+                  foreground="gray").pack(anchor="w")
+        self.txt_accounts = tk.Text(acc_frm, height=3, font=("Consolas", 9))
+        self.txt_accounts.pack(fill="x", pady=2)
+
         # ===== Tab 2：自动答题 =====
         tab_fill = ttk.Frame(self.notebook, padding=8)
         self.notebook.add(tab_fill, text="📝 自动答题")
@@ -1556,26 +1562,49 @@ class App:
         if not self.session:
             messagebox.showwarning("提示", "请先验证登录")
             return
-        uid = self.entry_uid.get().strip()
-        if not uid:
-            self.log("[*] uid 为空，自动探测 ...")
-            ctx = detect_user_context(self.session, int(self.entry_cid.get().strip() or 294))
-            if not ctx:
-                messagebox.showerror("错误", "无法探测 uid，请手动填写")
-                return
-            self.uid = ctx["uid"]
-            self.entry_uid.insert(0, str(self.uid))
-        else:
-            self.uid = int(uid)
-
-        self.classid = int(self.entry_classid.get().strip() or 788564)
         cid = int(self.entry_cid.get().strip() or 294)
+        self.classid = int(self.entry_classid.get().strip() or 788564)
+
+        # 多账号：每行一个 cookie；为空则退回上方单个 Cookie
+        raw = self.txt_accounts.get("1.0", "end").strip()
+        cookies = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+        if not cookies:
+            cookie = self.entry_cookie.get().strip()
+            if not cookie:
+                messagebox.showwarning("提示", "请先获取 Cookie")
+                return
+            cookies = [cookie]
+
+        # 单账号才使用「用户 ID」输入框；多账号各自自动探测
+        if len(cookies) == 1:
+            uid = self.entry_uid.get().strip()
+            if not uid:
+                self.log("[*] uid 为空，自动探测 ...")
+                ctx = detect_user_context(self.session, cid)
+                if not ctx:
+                    messagebox.showerror("错误", "无法探测 uid，请手动填写")
+                    return
+                self.uid = ctx["uid"]
+                self.entry_uid.insert(0, str(self.uid))
+            else:
+                self.uid = int(uid)
+        else:
+            self.uid = 0
+
         wait = float(self.entry_wait.get().strip() or 90)
         jitter = float(self.entry_jitter.get().strip() or 0)
-        workers = 1
-        if self.entry_workers.get().strip() not in ("", "1"):
-            self.log("[!] 同一账号并发会被平台判定为“多端学习/刷课”，已强制串行（workers=1）")
-        cookie = self.entry_cookie.get().strip()
+        try:
+            workers = int(self.entry_workers.get().strip() or 1)
+        except Exception:
+            workers = 1
+        if len(cookies) == 1:
+            # 同账号并发会被判定为“多端学习/刷课”
+            if workers != 1:
+                self.log("[!] 同一账号并发会被判定为“多端学习/刷课”，已强制串行（workers=1）")
+            workers = 1
+        else:
+            workers = max(1, min(workers, len(cookies)))
+            self.log(f"[*] 多账号模式：{len(cookies)} 个账号，同时运行 {workers} 个")
 
         scos = self._resolve_scos()
         if not scos:
@@ -1586,81 +1615,114 @@ class App:
         self.btn_start.config(state="disabled")
         self.btn_solve.config(state="disabled")
         self.btn_stop.config(state="normal")
-        self.progress.config(maximum=len(scos), value=0)
-        self._set_status(f"开始挂机：{len(scos)} 个 SCO")
+        self.progress.config(maximum=len(scos) * len(cookies), value=0)
+        self._set_status(f"开始挂机：{len(cookies)} 账号 × {len(scos)} SCO")
 
         self.worker_thread = threading.Thread(
             target=self._run_workers,
-            args=(scos, cid, self.classid, wait, jitter, workers, cookie),
+            args=(scos, cid, self.classid, wait, jitter, workers, cookies),
             daemon=True,
         )
         self.worker_thread.start()
 
-    def _run_workers(self, scos, cid, classid, wait, jitter, workers, cookie):
+    def _run_workers(self, scos, cid, classid, wait, jitter, workers, cookies):
         log = self.log
-        log(f"[*] 共 {len(scos)} 个 SCO，wait={wait}s（同账号串行执行，避免并发被判多端/刷课）")
+        total = len(scos) * len(cookies)
+        log(f"[*] {len(cookies)} 个账号 × {len(scos)} 个 SCO，账号内串行，wait={wait}s")
         state = {"done": 0, "sec": 0, "ok": 0, "fail": 0}
+        lock = threading.Lock()
         t0 = time.time()
 
-        # 全程复用同一个 Session，避免同一账号出现大量独立会话
-        c = Client(make_session(cookie), self.uid, cid, classid)
+        def run_account(index, cookie):
+            tag = f"账号{index + 1}"
 
-        # 预热：像浏览器一样先加载一次课程页，建立正常的页面会话
-        try:
-            c.s.get(f"{BASE}/student/StudyCourse.aspx?cid={cid}&classid={classid}"
-                    f"&sco={scos[0]}", timeout=30)
-            log("[*] 已加载课程页面（预热会话）")
-        except Exception as e:
-            log(f"[!] 课程页面预热失败（继续执行）: {e}")
-
-        for idx, scoid in enumerate(scos, 1):
-            if self.stop_flag.is_set():
-                log("[!] 已停止，跳过剩余 SCO")
-                break
+            # 每个账号独立 Session / uid（多账号各自的 uid 不相同）
             try:
-                _, sec = c.process_sco(scoid, wait=wait, jitter=jitter, log=log)
-                state["done"] += 1
-                state["sec"] += sec
-                state["ok"] += 1
-                log(f"[{idx:>3}/{len(scos)}] ✅ {scoid[:28]}…  +{sec}s")
-            except AccountLocked as e:
-                state["done"] += 1
-                state["fail"] += 1
-                log(f"[{idx:>3}/{len(scos)}] ⛔ {scoid[:28]}…  {e}")
-                log("[!] 账号已被风控锁定，立即停止，避免继续加重")
-                self.stop_flag.set()
-                break
-            except CaptchaRequired as e:
-                state["done"] += 1
-                state["fail"] += 1
-                log(f"[{idx:>3}/{len(scos)}] ⛔ {scoid[:28]}…  {e}")
-                log("[!] 触发滑块验证，立即停止，请过一段时间再试")
-                self.stop_flag.set()
-                break
+                s = make_session(cookie)
+                ctx = detect_user_context(s, cid) or {}
+                uid = (self.uid if (len(cookies) == 1 and self.uid)
+                       else int(ctx.get("uid") or 0))
+                acid = int(ctx.get("classid") or classid)
+                if not uid:
+                    with lock:
+                        state["done"] += len(scos)
+                        state["fail"] += len(scos)
+                    log(f"[{tag}] ❌ 无法探测 uid，跳过该账号")
+                    return
+                log(f"[{tag}] 登录态就绪 uid={uid} classid={acid}")
+                c = Client(s, uid, cid, acid)
+                # 预热：像浏览器一样先加载一次课程页
+                try:
+                    c.s.get(f"{BASE}/student/StudyCourse.aspx?cid={cid}&classid={acid}"
+                            f"&sco={scos[0]}", timeout=30)
+                except Exception as e:
+                    log(f"[{tag}] 预热失败（继续）: {e}")
             except Exception as e:
-                state["done"] += 1
-                state["fail"] += 1
-                log(f"[{idx:>3}/{len(scos)}] ❌ {scoid[:28]}…  {e}")
-            self.root.after(0, lambda v=state["done"]: self.progress.config(value=v))
-            if idx < len(scos) and not self.stop_flag.is_set():
-                time.sleep(random.uniform(3.0, 8.0))
+                with lock:
+                    state["done"] += len(scos)
+                    state["fail"] += len(scos)
+                log(f"[{tag}] ❌ 初始化失败：{e}")
+                return
 
-        # 正常退出学习：与网页一致，清掉“待验证”状态
+            for idx, scoid in enumerate(scos, 1):
+                if self.stop_flag.is_set():
+                    return
+                try:
+                    _, sec = c.process_sco(scoid, wait=wait, jitter=jitter,
+                                           log=lambda m: log(f"[{tag}] {m}"))
+                    with lock:
+                        state["done"] += 1
+                        state["sec"] += sec
+                        state["ok"] += 1
+                        done = state["done"]
+                    log(f"[{tag}] [{idx:>3}/{len(scos)}] ✅ {scoid[:24]}…  +{sec}s")
+                except AccountLocked as e:
+                    with lock:
+                        state["done"] += 1
+                        state["fail"] += 1
+                        done = state["done"]
+                    log(f"[{tag}] ⛔ {scoid[:24]}…  {e}（该账号停止）")
+                    return
+                except CaptchaRequired as e:
+                    with lock:
+                        state["done"] += 1
+                        state["fail"] += 1
+                        done = state["done"]
+                    log(f"[{tag}] ⛔ {scoid[:24]}…  {e}（该账号停止，请过一段时间再试）")
+                    return
+                except Exception as e:
+                    with lock:
+                        state["done"] += 1
+                        state["fail"] += 1
+                        done = state["done"]
+                    log(f"[{tag}] ❌ {scoid[:24]}…  {e}")
+                self.root.after(0, lambda v=done: self.progress.config(value=v))
+                if idx < len(scos) and not self.stop_flag.is_set():
+                    time.sleep(random.uniform(3.0, 8.0))
+
+            # 正常退出学习：与网页一致，清掉“待验证”状态
+            try:
+                c.post(action="removeNoCaptcha", uid=uid, nocache=random.random())
+            except Exception:
+                pass
+
         try:
-            c.post(action="removeNoCaptcha", uid=self.uid, nocache=random.random())
-        except Exception:
-            pass
-
-        dt = time.time() - t0
-        log(f"\n===== 完成 =====")
-        log(f"成功 {state['ok']} / 失败 {state['fail']} / 总计 {len(scos)}")
-        log(f"服务器累计 +{state['sec']}s（{state['sec']/60:.1f} 分钟）")
-        log(f"实际耗时 {dt:.1f}s")
-        self.root.after(0, lambda: self.btn_start.config(state="normal"))
-        self.root.after(0, lambda: self.btn_solve.config(state="normal"))
-        self.root.after(0, lambda: self.btn_stop.config(state="disabled"))
-        self.root.after(0, lambda: self._set_status(
-            "已停止" if self.stop_flag.is_set() else "完成"))
+            if len(cookies) == 1:
+                run_account(0, cookies[0])
+            else:
+                with ThreadPoolExecutor(max_workers=workers) as ex:
+                    list(ex.map(lambda p: run_account(p[0], p[1]), enumerate(cookies)))
+        finally:
+            dt = time.time() - t0
+            log(f"\n===== 完成 =====")
+            log(f"成功 {state['ok']} / 失败 {state['fail']} / 总计 {total}")
+            log(f"服务器累计 +{state['sec']}s（{state['sec'] / 60:.1f} 分钟）")
+            log(f"实际耗时 {dt:.1f}s")
+            self.root.after(0, lambda: self.btn_start.config(state="normal"))
+            self.root.after(0, lambda: self.btn_solve.config(state="normal"))
+            self.root.after(0, lambda: self.btn_stop.config(state="disabled"))
+            self.root.after(0, lambda: self._set_status(
+                "已停止" if self.stop_flag.is_set() else "完成"))
 
     def on_solve(self):
         cookie = self.entry_cookie.get().strip()
