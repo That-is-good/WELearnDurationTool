@@ -346,6 +346,14 @@ def detect_user_context(session, cid: int = 294) -> dict:
     return result if result["uid"] else None
 
 
+class AccountLocked(Exception):
+    """账号被刷课风控锁定。"""
+
+
+class CaptchaRequired(Exception):
+    """平台要求人工滑块验证。"""
+
+
 # ============================================================
 # Client（只挂时长，不动 interactions）
 # ============================================================
@@ -358,11 +366,15 @@ class Client:
         self.ajax = f"{BASE}/Ajax/SCO.aspx?uid={uid}"
 
     def post(self, **params) -> dict:
+        # 与网页一致：Referer 带上当前 SCO（真实浏览器就是这样发的）
+        referer = f"{BASE}/student/StudyCourse.aspx?cid={self.cid}&classid={self.classid}"
+        if params.get("scoid"):
+            referer += f"&sco={params['scoid']}"
         headers = {
             "X-Requested-With": "XMLHttpRequest",
             "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
             "Origin": BASE,
-            "Referer": f"{BASE}/student/StudyCourse.aspx?cid={self.cid}",
+            "Referer": referer,
             "Accept": "application/json, text/javascript, */*; q=0.01",
         }
         r = self.s.post(self.ajax, data=params, headers=headers, timeout=30)
@@ -373,66 +385,109 @@ class Client:
             return {"raw": r.text[:300]}
 
     def process_sco(self, scoid: str, *, wait: float, jitter: float = 0.0, log=None) -> tuple:
-        if jitter > 0:
-            actual_wait = wait + random.uniform(0, jitter)
-        else:
-            actual_wait = wait
         uid, cid, classid = self.uid, self.cid, self.classid
-        # 风控
-        r = self.post(action="isPausing", uid=uid, nocache=time.time())
-        if r.get("isPausing"):
-            raise RuntimeError(f"账号被锁定 {r.get('pausingMinute', '?')} 分钟")
-        r = self.post(action="checkNoCaptcha", uid=uid, nocache=time.time())
-        if r.get("status") == 0:
-            raise RuntimeError("需要滑块验证")
 
-        # SCO 地址
-        r = self.post(action="scoAddr", cid=cid, scoid=scoid, nocache=time.time())
+        def _log(msg):
+            (log or print)(msg)
+
+        actual_wait = wait + (random.uniform(0, jitter) if jitter > 0 else 0)
+
+        # 1) 风控：锁定 / 滑块
+        r = self.post(action="isPausing", uid=uid, nocache=random.random())
+        if r.get("isPausing"):
+            m = int(r.get("pausingMinute", 0) or 0)
+            raise AccountLocked(f"账号被锁定 {m} 分钟" if m <= 30 else "账号今日已被锁定")
+        r = self.post(action="checkNoCaptcha", uid=uid, nocache=random.random())
+        if r.get("status") == 0:
+            raise CaptchaRequired("需要滑块验证")
+
+        # 2) SCO 地址
+        r = self.post(action="scoAddr", cid=cid, scoid=scoid, nocache=random.random())
         if r.get("ret") != 0:
             raise RuntimeError(f"scoAddr 失败: {r}")
 
-        # 历史 total_time
-        hist_total = 0
+        # 3) 开始（与网页一致：startsco 之后才读 cmi）
+        r = self.post(action="startsco160928", cid=cid, scoid=scoid,
+                      uid=uid, classid=classid, tid=-1, nocache=random.random())
+        if r.get("ret") != 0:
+            raise RuntimeError(f"startsco 失败: {r}")
+        if str(r.get("enableview", "")).lower() == "true":
+            _log("    [复习模式] 该 SCO 不计时，跳过")
+            return scoid, 0
+        timelimitsec = int(r.get("timelitsec", 0) or 0)
+        use_seconds = int(r.get("useSeconds", 0) or 0)
+        if timelimitsec and use_seconds >= timelimitsec:
+            _log(f"    [已学满] useSeconds={use_seconds} >= {timelimitsec}")
+            return scoid, 0
+        if timelimitsec:
+            actual_wait = min(actual_wait, timelimitsec - use_seconds)
+
+        # 4) 补齐网页会发的辅助请求，避免请求指纹过于异常
         try:
-            info = self.post(action="getscoinfo_v7", cid=cid, scoid=scoid,
-                             uid=uid, nocache=time.time())
-            raw = info.get("comment", "") or ""
-            if raw:
-                hist_total = int(json.loads(raw).get("cmi", {}).get("total_time", 0) or 0)
+            self.post(action="getScoShowAI", cid=cid, scoid=scoid, nocache=random.random())
+            self.post(action="getclassname", cid=classid, nocache=random.random())
         except Exception:
             pass
 
-        # 开始
-        t0 = time.time()
-        r = self.post(action="startsco160928", cid=cid, scoid=scoid,
-                      uid=uid, classid=classid, tid=-1, nocache=time.time())
-        if r.get("ret") != 0:
-            raise RuntimeError(f"startsco 失败: {r}")
-        timelimitsec = int(r.get("timelitsec", 0) or 0)
+        # 5) 读历史 cmi：保留原有分数与完成状态，不再无脑写 completed
+        hist_total = 0
+        score_scaled = ""
+        progress_measure = ""
+        completion_status = "unknown"
+        try:
+            info = self.post(action="getscoinfo_v7", cid=cid, scoid=scoid,
+                             uid=uid, nocache=random.random())
+            raw = info.get("comment", "") or ""
+            if raw:
+                cmi = (json.loads(raw) or {}).get("cmi", {}) or {}
+                hist_total = int(cmi.get("total_time", 0) or 0)
+                score_scaled = (cmi.get("score") or {}).get("scaled", "") or ""
+                progress_measure = cmi.get("progress_measure", "") or ""
+                completion_status = cmi.get("completion_status", "") or "unknown"
+        except Exception:
+            pass
 
-        # 只发心跳，不 setscoinfo
+        # 6) 心跳：严格按网页的 60 秒节拍
+        t0 = time.time()
+        next_tick = 60.0
         while True:
-            now = time.time()
-            if now - t0 >= actual_wait:
+            elapsed = time.time() - t0
+            if elapsed >= actual_wait:
                 break
-            time.sleep(max(0.1, min(60.0, actual_wait - (now - t0))))
-            sec = int(time.time() - t0)
+            time.sleep(max(0.2, min(next_tick - elapsed, actual_wait - elapsed))
+                       + random.uniform(0, 0.8))
+            elapsed = time.time() - t0
+            if elapsed >= actual_wait:
+                break
+            sec = int(elapsed)
             if sec <= 0:
                 continue
             try:
-                self.post(action="keepsco_with_getticket_with_updatecmitime",
-                          uid=uid, cid=cid, scoid=scoid,
-                          session_time=sec, total_time=hist_total + sec,
-                          timelimitsec=timelimitsec, endcaltime="false",
-                          nocache=time.time())
+                r = self.post(action="keepsco_with_getticket_with_updatecmitime",
+                              uid=uid, cid=cid, scoid=scoid,
+                              session_time=sec, total_time=hist_total + sec,
+                              timelimitsec=timelimitsec, endcaltime="false",
+                              nocache=random.random())
+                if int(r.get("ret", 0)) not in (0, 1):
+                    _log(f"    [心跳异常] {r}")
+            except Exception as e:
+                _log(f"    [心跳失败] {e}")
+            next_tick += 60.0
+
+        # 7) 结束：先结算，再补一次 updatecmitime（与网页 EndSCO 一致）
+        r = self.post(action="savescoinfo160928", cid=cid, scoid=scoid, uid=uid,
+                      progress=progress_measure or 0, crate=score_scaled,
+                      tid=-1, status="unknown", cstatus=completion_status,
+                      trycount=0, endcaltime="false", nocache=random.random())
+        sec = int(r.get("seconds", 0) or 0)
+        if sec > 0:
+            try:
+                self.post(action="updatecmitime", uid=uid, cid=cid, scoid=scoid,
+                          total_time=hist_total + sec, session_time=sec,
+                          nocache=random.random())
             except Exception:
                 pass
-
-        r = self.post(action="savescoinfo160928", cid=cid, scoid=scoid, uid=uid,
-                      progress=1, crate="", status="unknown",
-                      cstatus="completed", trycount=0, endcaltime="false",
-                      nocache=time.time())
-        return scoid, int(r.get("seconds", 0) or 0)
+        return scoid, sec
     
     def _extract_scos_from_block(self, html: str) -> list:
         """
@@ -556,6 +611,574 @@ class Client:
 
 
 # ============================================================
+# Playwright 零交互答题
+# ============================================================
+# 外层调度（登录 / 抓 SCO / SPA 切页 / 提交监控 / 正确率）是通用的；
+# 下面 SOLVE_JS 是「课件适配器」，目前只适配新版视听说这类 et-* Angular 课件。
+# 换其他教材（非 et-* 结构）时，只需新增一个 adapter 并在此选择，不用改调度逻辑。
+# 该脚本注入到「课件 iframe」上下文中执行：
+#   · 不点击、不输入、不滚动，只调用课件自己的 Angular controller 填答案并提交
+#   · 正确率按本页实际题量计算：答对题数 = floor(题数 × 正确率)
+SOLVE_JS = r"""
+async (opts) => {
+  let ACC = Number(opts && opts.accuracy);
+  if (isNaN(ACC)) ACC = 100;
+  ACC = Math.max(0, Math.min(100, ACC));
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+  // 课件提交前会弹 confirm（“只能提交一次，是否继续”），
+  // Playwright 默认 dismiss 会让 confirm 返回 false，导致 submit 被 reject。
+  try { window.confirm = function () { return true; }; } catch (e) {}
+  try { window.alert = function () {}; } catch (e) {}
+
+  function waitFor(cond, timeout) {
+    const end = Date.now() + (timeout || 20000);
+    return new Promise(resolve => {
+      (function tick() {
+        let ok = false;
+        try { ok = cond(); } catch (e) {}
+        if (ok) return resolve(true);
+        if (Date.now() > end) return resolve(false);
+        setTimeout(tick, 300);
+      })();
+    });
+  }
+
+  const ready = await waitFor(() => window.angular && document.querySelector('et-item'), 25000);
+  if (!ready) return { ok: false, reason: 'timeout: no et-item/angular' };
+
+  const angular = window.angular;
+  const itemEl = document.querySelector('et-item');
+  let itemCtrl = null;
+  try { itemCtrl = angular.element(itemEl).controller('etItem'); } catch (e) {}
+  if (!itemCtrl) return { ok: false, reason: 'no etItem controller' };
+
+  let injector = null;
+  try {
+    const appRoot = document.querySelector('.app, [ng-app], body');
+    injector = angular.element(appRoot).injector();
+  } catch (e) {}
+  if (!injector) return { ok: false, reason: 'no injector' };
+  const rootScope = injector.get('$rootScope');
+
+  // 同一个 SCO 可能有多个 et-item，必须用元素所属 item 的 controller，
+  // 否则 handleStatusChange 会拿到不属于该 item 的 id（O[id] undefined）。
+  const itemCtrls = [];
+  const seenCtrls = new Set();
+  function itemCtrlOf(el) {
+    let node = el, itemEl = null;
+    while (node) {
+      if (node.tagName && node.tagName.toLowerCase() === 'et-item') { itemEl = node; break; }
+      node = node.parentElement;
+    }
+    if (!itemEl) itemEl = document.querySelector('et-item');
+    if (!itemEl) return null;
+    let c = null;
+    try { c = angular.element(itemEl).controller('etItem'); } catch (e) {}
+    if (c && !seenCtrls.has(c)) { seenCtrls.add(c); itemCtrls.push(c); }
+    return c;
+  }
+  const errors = [];
+
+  // 确认课程 SPA 已经停在目标 SCO，避免拿到上一页残留的 et-item
+  const expect = (opts && opts.target) ? String(opts.target) : null;
+  const readCur = () => {
+    try {
+      const p = injector.get('pathInfo');
+      const c = p && p.current && p.current.sco && p.current.sco.id;
+      return c || null;
+    } catch (e) { return null; }
+  };
+  if (expect) {
+    const cur0 = readCur();
+    if (cur0 && cur0 !== expect && cur0 !== 'm-' + expect) {
+      const switched = await waitFor(() => {
+        const c = readCur();
+        return c === expect || c === 'm-' + expect;
+      }, 8000);
+      if (!switched) {
+        return { ok: false, reason: 'sco mismatch', current: readCur(), target: expect };
+      }
+    }
+  }
+
+  // 正确率用“误差扩散”跨页累计：长期答错比例 = 1 - 正确率。
+  // 不再按单页/单题型题量向下取整，避免「1 道判断题 + 95%」被判成必错。
+  const accState = window.__welearn_ans_state || (window.__welearn_ans_state = { debt: 0 });
+  function decideWrong() {
+    accState.debt += (1 - ACC / 100);
+    if (accState.debt >= 1 - 1e-9) { accState.debt -= 1; return true; }
+    return false;
+  }
+
+  function pickWrongChoiceIndex(correctIndices, el) {
+    const n = el.querySelectorAll('li, et-item-option, .choice-item, .option-item, [role="option"]').length;
+    const correct = new Set(correctIndices);
+    const cand = [];
+    for (let i = 0; i < n; i++) if (!correct.has(i)) cand.push(i);
+    return cand.length ? cand[Math.floor(Math.random() * cand.length)] : null;
+  }
+
+  function makeWrongBlankAnswer(answer) {
+    const cands = [answer + 'x', 'wrong', '0'];
+    if (answer.length > 1) cands.push(answer.slice(0, -1));
+    const valid = cands.filter(v => v && v !== answer);
+    return valid.length ? valid[Math.floor(Math.random() * valid.length)] : answer + 'x';
+  }
+
+  function pickWrongSelectValue(correctValue, el) {
+    const cands = Array.from(el.querySelectorAll('option'))
+      .map(o => o.value)
+      .filter(v => v && v !== correctValue && v !== '0' && !/^(null|undefined)$/i.test(v));
+    return cands.length ? cands[Math.floor(Math.random() * cands.length)] : null;
+  }
+
+  function makeWrongMatchingList(keys, el) {
+    let rightCount = el.querySelectorAll('.right-column .item, .right .item, .right-item').length;
+    if (!rightCount) {
+      let maxR = -1;
+      keys.forEach(t => { if (Array.isArray(t)) t.forEach(r => { if (r > maxR) maxR = r; }); });
+      rightCount = Math.max(2, maxR + 2);
+    }
+    if (rightCount <= 1) return null;
+    const out = [];
+    keys.forEach((targets, leftIndex) => {
+      if (!Array.isArray(targets)) return;
+      targets.forEach(rightIndex => out.push(leftIndex + '[.]' + ((rightIndex + 1) % rightCount)));
+    });
+    return out.length ? out : null;
+  }
+
+  let filled = 0;
+
+  const choices = Array.from(document.querySelectorAll('et-choice'));
+  choices.forEach((el, idx) => {
+    const id = el.id; if (!id) return;
+    const c = angular.element(el).controller('etChoice');
+    if (!c || !c.hasKey || !c.key) return;
+    let answerStr = c.key.map(i => 'choice' + (i + 1)).join('[,]');
+    let result = 'correct', score = c.key.length;
+    if (decideWrong()) {
+      const w = pickWrongChoiceIndex(c.key, el);
+      if (w !== null) { answerStr = 'choice' + (w + 1); result = 'incorrect'; score = 0; }
+    }
+    const ic = itemCtrlOf(el);
+    if (ic) {
+      try {
+        ic.handleStatusChange({ id: id, isCompleted: true, isScored: true, isDirty: true,
+          score: score, interaction: { id: id, type: 'multiple_choice', learner_response: answerStr, result: result } });
+        filled++;
+      } catch (e) { errors.push('choice ' + id + ': ' + (e && e.message || e)); }
+    }
+    try { rootScope.$broadcast('answerRestore.' + id, { learner_response: answerStr }); } catch (e) {}
+  });
+
+  const blanks = Array.from(document.querySelectorAll('et-blank'));
+  blanks.forEach((el, idx) => {
+    const id = el.id; if (!id) return;
+    const keyEl = el.querySelector('.key'); if (!keyEl) return;
+    let answer = keyEl.textContent.trim();
+    let result = 'correct', score = 1;
+    if (decideWrong()) { answer = makeWrongBlankAnswer(answer); result = 'incorrect'; score = 0; }
+    if (el.tagName.toLowerCase() === 'et-blank') { try { rootScope.$broadcast('optionIn.' + id, answer); } catch (e) {} }
+    const ic = itemCtrlOf(el);
+    if (ic) {
+      try {
+        ic.handleStatusChange({ id: id, isCompleted: true, isScored: true, isDirty: true, score: score,
+          interaction: { id: id, type: 'fill_in', learner_response: answer, result: result } });
+        filled++;
+      } catch (e) { errors.push('blank ' + id + ': ' + (e && e.message || e)); }
+    }
+  });
+
+  const tofs = Array.from(document.querySelectorAll('et-tof'));
+  tofs.forEach((el, idx) => {
+    const id = el.id; if (!id) return;
+    const c = angular.element(el).controller('etTof'); if (!c) return;
+    let k = el.getAttribute('key'); if (!k && c.key) k = c.key[0]; if (!k) return;
+    let val = String(k).toLowerCase() === 't' ? 't' : 'f';
+    let result = 'correct', score = 1;
+    if (decideWrong()) { val = val === 't' ? 'f' : 't'; result = 'incorrect'; score = 0; }
+    try { c.value = [val]; } catch (e) {}
+    const ic = itemCtrlOf(el);
+    if (ic) {
+      try {
+        ic.handleStatusChange({ id: id, isCompleted: true, isScored: true, isDirty: true, score: score,
+          interaction: { id: id, type: 'true_false', learner_response: val === 't' ? 'true' : 'false', result: result } });
+        filled++;
+      } catch (e) { errors.push('tof ' + id + ': ' + (e && e.message || e)); }
+    }
+  });
+
+  const selects = Array.from(document.querySelectorAll('et-select'));
+  selects.forEach((el, idx) => {
+    const id = el.id; if (!id) return;
+    const c = angular.element(el).controller('etSelect'); if (!c) return;
+    let k = el.getAttribute('key');
+    if (!k) { const ko = el.querySelector('option.key'); k = ko ? ko.value.replace('choice', '') : null; }
+    if (!k) return;
+    let val = 'choice' + k;
+    let result = 'correct', score = 1;
+    if (decideWrong()) { const w = pickWrongSelectValue(val, el); if (w) { val = w; result = 'incorrect'; score = 0; } }
+    try { c.value = val; } catch (e) {}
+    const ic = itemCtrlOf(el);
+    if (ic) {
+      try {
+        ic.handleStatusChange({ id: id, isCompleted: true, isScored: true, isDirty: true, score: score,
+          interaction: { id: id, type: 'multiple_choice', learner_response: val, result: result } });
+        filled++;
+      } catch (e) { errors.push('select ' + id + ': ' + (e && e.message || e)); }
+    }
+  });
+
+  const matchings = Array.from(document.querySelectorAll('et-matching'));
+  matchings.forEach((el, idx) => {
+    const id = el.id; if (!id) return;
+    const c = angular.element(el).controller('etMatching'); if (!c || !c.keys) return;
+    const list = [];
+    c.keys.forEach((targets, li) => { if (Array.isArray(targets)) targets.forEach(ri => list.push(li + '[.]' + ri)); });
+    let resp = list.join('[,]');
+    let result = 'correct', score = c.keys.length;
+    if (decideWrong()) {
+      const w = makeWrongMatchingList(c.keys, el);
+      if (w) { resp = w.join('[,]'); result = 'incorrect'; score = 0; }
+    }
+    if (!resp) return;
+    const ic = itemCtrlOf(el);
+    if (ic) {
+      try {
+        ic.handleStatusChange({ id: id, isCompleted: true, isScored: true, isDirty: true, score: score,
+          interaction: { id: id, type: 'matching', learner_response: resp, result: result } });
+        filled++;
+      } catch (e) { errors.push('matching ' + id + ': ' + (e && e.message || e)); }
+    }
+    try { rootScope.$broadcast('answerRestore.' + id, { learner_response: resp }); } catch (e) {}
+  });
+
+  try { if (!rootScope.$$phase) rootScope.$apply(); } catch (e) {}
+  await sleep(1200);
+
+  if (filled === 0) return { ok: false, reason: 'no answerable items', filled: 0, errors: errors };
+  if (itemCtrls.length === 0) itemCtrls.push(itemCtrl);
+
+  // 等所有 item 的 scormInfo 就绪（刚切页时可能还没生成）
+  for (const ic of itemCtrls) {
+    await waitFor(() => { try { return !!ic.scormInfo; } catch (e) { return false; } }, 12000);
+  }
+  try { if (!rootScope.$$phase) rootScope.$apply(); } catch (e) {}
+  await sleep(400);
+
+  let submittedAny = false, lastErr = null;
+  for (const ic of itemCtrls) {
+    let done = false;
+    try { done = !!ic.isSubmitted; } catch (e) {}
+    if (done) { submittedAny = true; continue; }
+
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      try {
+        if (ic.isSubmitted) { done = true; break; }
+        const p = ic.submit();
+        if (p && typeof p.then === 'function') {
+          await new Promise((resolve, reject) => {
+            p.then(resolve, reject);
+            // 在 digest 外补一次 $apply，避免 $q promise 挂在未完成 digest 上
+            setTimeout(() => { try { if (!rootScope.$$phase) rootScope.$apply(); } catch (e) {} }, 200);
+          });
+        }
+        done = true;
+        break;
+      } catch (e) {
+        const detail = (e && (e.message || e.reason || e.statusText || e.name));
+        lastErr = detail ? String(detail) : String(e);
+        if (detail === undefined) lastErr = 'undefined(rejected)';
+        if (String(lastErr).indexOf('只能提交一次') >= 0) { done = true; break; }
+        if (String(lastErr).indexOf('请完成所有') >= 0) { break; }
+        await sleep(1500);
+        try { if (!rootScope.$$phase) rootScope.$apply(); } catch (x) {}
+      }
+    }
+    if (done) submittedAny = true;
+  }
+  try { if (!rootScope.$$phase) rootScope.$apply(); } catch (e) {}
+
+  if (submittedAny) return { ok: true, filled: filled, items: itemCtrls.length, errors: errors };
+
+  const first = itemCtrls[0];
+  let hasScorm = false, isSubmitted = false;
+  try { hasScorm = !!first.scormInfo; } catch (e) {}
+  try { isSubmitted = !!first.isSubmitted; } catch (e) {}
+  return { ok: false, reason: 'submit error: ' + lastErr, filled: filled,
+           hasScormInfo: hasScorm, isSubmitted: isSubmitted,
+           items: itemCtrls.length, errors: errors };
+}
+"""
+
+
+def cookies_for_playwright(cookie_string: str):
+    """把 header 形式的 cookie 字符串转成 Playwright add_cookies 需要的结构。"""
+    jar = parse_cookie_string(cookie_string)
+    if not jar:
+        return None
+    return [{"name": k, "value": v, "domain": ".sflep.com", "path": "/"} for k, v in jar.items()]
+
+
+def _wait_content_frame(page, timeout=30):
+    """等待课件 iframe 内出现 et-item（说明 Angular 课件已就绪）。"""
+    end = time.time() + timeout
+    while time.time() < end:
+        for f in page.frames:
+            try:
+                if f.query_selector("et-item"):
+                    return f
+            except Exception:
+                continue
+        page.wait_for_timeout(1000)
+    return None
+
+
+_BOOK_FRAME_JS = r"""
+() => {
+  try {
+    const a = window.angular;
+    if (!a) return false;
+    const r = document.querySelector('.app, [ng-app], body');
+    if (!r) return false;
+    const inj = a.element(r).injector();
+    return !!(inj && inj.get('pathInfo'));
+  } catch (e) { return false; }
+}
+"""
+
+
+def _wait_book_frame(page, timeout=30):
+    """等待课程 SPA 帧（能取到 pathInfo）就绪，用于 SCO 导航。"""
+    end = time.time() + timeout
+    while time.time() < end:
+        for f in page.frames:
+            try:
+                if f.evaluate(_BOOK_FRAME_JS):
+                    return f
+            except Exception:
+                continue
+        page.wait_for_timeout(1000)
+    return None
+
+
+# 读取课程 SPA 当前所在的 SCO id（在同一课件帧内执行）
+CURRENT_SCO_JS = r"""
+() => {
+  try {
+    const a = window.angular;
+    if (!a) return null;
+    const root = document.querySelector('.app, [ng-app], body');
+    const inj = a.element(root).injector();
+    const p = inj.get('pathInfo');
+    const cur = p && p.current && p.current.sco;
+    return cur ? cur.id : null;
+  } catch (e) { return null; }
+}
+"""
+
+# 在课程 SPA 内部切换 SCO，而不是重新加载 StudyCourse.aspx
+GOTO_JS = r"""
+(id) => {
+  try {
+    const a = window.angular;
+    if (!a) return { ok: false, reason: 'no angular' };
+    const root = document.querySelector('.app, [ng-app], body');
+    const inj = a.element(root).injector();
+    if (!inj) return { ok: false, reason: 'no injector' };
+    const api = inj.get('apiService');
+    const p = inj.get('pathInfo');
+    if (!api) return { ok: false, reason: 'no apiService' };
+    let noweb = false;
+    try {
+      const all = (p && p.allSco) || [];
+      const s = all.find(x => x.id === id || x.id === 'm-' + id);
+      if (s && s.noweb) noweb = true;
+    } catch (e) {}
+    api.set('cci.service.goto', (noweb ? 'ITEM-m-' : 'ITEM-') + id);
+    api.commit();
+    return { ok: true };
+  } catch (e) { return { ok: false, reason: String(e) }; }
+}
+"""
+
+
+def _current_sco(frame):
+    try:
+        return frame.evaluate(CURRENT_SCO_JS)
+    except Exception:
+        return None
+
+
+def _ensure_sco(page, frame, target_id, log=None, timeout=25):
+    """确保课程 SPA 停在 target_id 这一 SCO 上；不在则通过 apiService 切换。"""
+    cur = _current_sco(frame)
+    if cur in (target_id, "m-" + target_id):
+        return True
+    try:
+        r = frame.evaluate(GOTO_JS, target_id)
+    except Exception as e:
+        if log:
+            log(f"    [goto] 注入失败: {e}")
+        return False
+    if isinstance(r, dict) and not r.get("ok"):
+        if log:
+            log(f"    [goto] 失败: {r}")
+        return False
+    end = time.time() + timeout
+    while time.time() < end:
+        cur = _current_sco(frame)
+        if cur in (target_id, "m-" + target_id):
+            page.wait_for_timeout(800)
+            return True
+        page.wait_for_timeout(500)
+    return False
+
+
+def playwright_solve_answers(scos, cid, classid, accuracy, cookie, log, stop_flag):
+    """零交互答题：逐 SCO 打开课程页，把答题脚本注入课件 iframe，提交后翻下一 SCO。"""
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        log("[!] 未安装 playwright，运行：pip install playwright && playwright install chromium")
+        return
+
+    cookies = cookies_for_playwright(cookie)
+    if not cookies:
+        log("[!] 没有可用 cookie，请先浏览器登录或读取本地 Cookie")
+        return
+
+    total = len(scos)
+    ok = skip = fail = 0
+
+    def start_browser(p):
+        b = p.chromium.launch(headless=False, channel="msedge")
+        c = b.new_context()
+        try:
+            c.add_cookies(cookies)
+        except Exception as e:
+            log(f"[!] 注入 cookie 失败: {e}")
+        pg = c.new_page()
+        return b, pg
+
+    try:
+        with sync_playwright() as p:
+            browser, page = start_browser(p)
+            # 课件提交时会弹 confirm，统一接受
+            page.on("dialog", lambda d: d.accept())
+            submitted = {"n": 0}
+
+            def on_request(req):
+                try:
+                    if "Ajax/SCO.aspx" in req.url and req.post_data and "setscoinfo" in req.post_data:
+                        submitted["n"] += 1
+                except Exception:
+                    pass
+
+            page.on("request", on_request)
+
+            # 只加载一次课程页，后续 SCO 全部在课程 SPA 内部切换
+            first_url = (f"{BASE}/student/StudyCourse.aspx?cid={cid}"
+                         f"&classid={classid}&sco={scos[0]}")
+            page.goto(first_url, wait_until="domcontentloaded", timeout=60000)
+            frame = _wait_book_frame(page)
+            if frame is None:
+                frame = _wait_content_frame(page)
+            if frame is None:
+                log("[!] 未找到课程 SPA，无法答题")
+                browser.close()
+                return
+
+            for idx, sco in enumerate(scos, 1):
+                if stop_flag.is_set():
+                    log("[!] 已停止，跳过剩余 SCO")
+                    break
+                target = sco[5:] if sco.upper().startswith("ITEM-") else sco
+                try:
+                    # 用户手动操作可能把页面切走，检测到就回到课程页
+                    if "StudyCourse.aspx" not in page.url:
+                        log("[!] 页面被切走，重新打开课程页")
+                        page.goto(first_url, wait_until="domcontentloaded", timeout=60000)
+                        frame = None
+
+                    if frame is None:
+                        frame = _wait_book_frame(page) or _wait_content_frame(page)
+                    if frame is None:
+                        log(f"[{idx:>3}/{total}] ⚠ 课程页未就绪，跳过 {target[:8]}…")
+                        skip += 1
+                        continue
+
+                    if not _ensure_sco(page, frame, target, log):
+                        # 帧可能已失效，重取一次再试
+                        frame = _wait_book_frame(page)
+                        if frame is None or not _ensure_sco(page, frame, target, log):
+                            log(f"[{idx:>3}/{total}] ⚠ 无法切换到 {target[:8]}…，跳过")
+                            skip += 1
+                            continue
+
+                    page.wait_for_timeout(1000)
+                    sco_frame = _wait_content_frame(page, timeout=15)
+                    if sco_frame is None:
+                        log(f"[{idx:>3}/{total}] ⚠ 非 et-* 课件（视频/听力或其他教材），跳过 {target[:8]}…")
+                        skip += 1
+                        continue
+                    before = submitted["n"]
+                    try:
+                        res = sco_frame.evaluate(SOLVE_JS, {"accuracy": accuracy, "target": target})
+                    except Exception as e:
+                        msg = str(e)
+                        # 用户手动操作/切页可能让执行上下文失效，重新定位后重试一次
+                        if ("Execution context" in msg or "detached" in msg
+                                or "Target closed" in msg or "Navigation" in msg):
+                            log("    [重试] 页面状态变化，重新定位课件…")
+                            page.wait_for_timeout(1500)
+                            frame = _wait_book_frame(page) or _wait_content_frame(page)
+                            if frame is None or not _ensure_sco(page, frame, target, log):
+                                raise
+                            page.wait_for_timeout(800)
+                            sco_frame = _wait_content_frame(page, timeout=15)
+                            if sco_frame is None:
+                                raise
+                            before = submitted["n"]
+                            res = sco_frame.evaluate(SOLVE_JS, {"accuracy": accuracy, "target": target})
+                        else:
+                            raise
+
+                    # 等父页面发出 setscoinfo
+                    for _ in range(20):
+                        if submitted["n"] > before:
+                            break
+                        page.wait_for_timeout(500)
+
+                    if submitted["n"] > before:
+                        ok += 1
+                        log(f"[{idx:>3}/{total}] ✅ 已提交 {target[:8]}…  {res}")
+                    elif isinstance(res, dict) and res.get("ok"):
+                        ok += 1
+                        log(f"[{idx:>3}/{total}] ✅ 已答题（未见 setscoinfo）{target[:8]}…  {res}")
+                    else:
+                        skip += 1
+                        log(f"[{idx:>3}/{total}] ⚠ 跳过 {target[:8]}…  {res}")
+                except Exception as e:
+                    fail += 1
+                    frame = None  # 帧可能已失效，下一轮重新获取
+                    log(f"[{idx:>3}/{total}] ❌ {target[:8]}…  {e}")
+
+                if idx < total and not stop_flag.is_set():
+                    page.wait_for_timeout(random.randint(1500, 4000))
+
+            browser.close()
+    except Exception as e:
+        log(f"[!] 浏览器答题异常退出: {e}")
+        return
+
+    log("\n===== 答题完成 =====")
+    log(f"成功 {ok} / 跳过 {skip} / 失败 {fail} / 总计 {total}")
+
+
+# ============================================================
 # Playwright 自动登录
 # ============================================================
 def playwright_login(username: str, password: str, log) -> bool:
@@ -620,7 +1243,7 @@ class App:
 
     # ---------------- UI ----------------
     def _build_ui(self):
-        # ---- 顶部：登录区 ----
+        # ---- 顶部：登录（时长 / 答题共用）----
         login_frm = ttk.LabelFrame(self.root, text="① 登录", padding=8)
         login_frm.pack(fill="x", padx=8, pady=4)
 
@@ -643,31 +1266,16 @@ class App:
         self.btn_check = ttk.Button(r2, text="验证登录", command=self.on_check_login)
         self.btn_check.pack(side="left")
 
-        # ---- 参数区 ----
-        param_frm = ttk.LabelFrame(self.root, text="② 参数", padding=8)
-        param_frm.pack(fill="x", padx=8, pady=4)
+        # ---- 公共参数（两种模式共用）----
+        common_frm = ttk.LabelFrame(self.root, text="② 课程参数", padding=8)
+        common_frm.pack(fill="x", padx=8, pady=4)
 
-        r3 = ttk.Frame(param_frm); r3.pack(fill="x", pady=2)
+        r3 = ttk.Frame(common_frm); r3.pack(fill="x", pady=2)
         ttk.Label(r3, text="Unit:").pack(side="left")
         self.combo_unit = ttk.Combobox(r3, width=8, state="readonly",
                                        values=["全部"] + [f"Unit {i}" for i in range(1, 9)])
         self.combo_unit.current(0)
         self.combo_unit.pack(side="left", padx=4)
-
-        ttk.Label(r3, text="每 SCO 停留(秒):").pack(side="left", padx=(12, 0))
-        self.entry_wait = ttk.Entry(r3, width=6)
-        self.entry_wait.insert(0, "90")
-        self.entry_wait.pack(side="left", padx=4)
-
-        ttk.Label(r3, text="抖动(秒):").pack(side="left", padx=(12, 0))
-        self.entry_jitter = ttk.Spinbox(r3, from_=0, to=120, width=5, increment=1)
-        self.entry_jitter.set(5)
-        self.entry_jitter.pack(side="left", padx=4)
-
-        ttk.Label(r3, text="并发:").pack(side="left", padx=(12, 0))
-        self.entry_workers = ttk.Entry(r3, width=4)
-        self.entry_workers.insert(0, "2")
-        self.entry_workers.pack(side="left", padx=4)
 
         ttk.Label(r3, text="课程 ID:").pack(side="left", padx=(12, 0))
         self.entry_cid = ttk.Entry(r3, width=6)
@@ -679,38 +1287,76 @@ class App:
         self.entry_classid.insert(0, "788564")
         self.entry_classid.pack(side="left", padx=4)
 
-        r4 = ttk.Frame(param_frm); r4.pack(fill="x", pady=2)
-        ttk.Label(r4, text="用户 ID:").pack(side="left")
-        self.entry_uid = ttk.Entry(r4, width=10)
+        ttk.Label(r3, text="用户 ID:").pack(side="left", padx=(12, 0))
+        self.entry_uid = ttk.Entry(r3, width=10)
         self.entry_uid.pack(side="left", padx=4)
-        ttk.Label(r4, text="（留空自动探测）", foreground="gray").pack(side="left")
-        self.btn_probe = ttk.Button(r4, text="探测 uid", command=self.on_probe_uid)
+        ttk.Label(r3, text="(留空自动探测)", foreground="gray").pack(side="left")
+        self.btn_probe = ttk.Button(r3, text="探测 uid", command=self.on_probe_uid)
         self.btn_probe.pack(side="left", padx=8)
 
-        # ---- 按钮区 ----
-        btn_frm = ttk.Frame(self.root, padding=4)
-        btn_frm.pack(fill="x", padx=8, pady=4)
-        self.btn_start = ttk.Button(btn_frm, text="▶ 开始挂机", command=self.on_start)
-        self.btn_start.pack(side="left", padx=4)
-        self.btn_dryrun = ttk.Button(btn_frm, text="列出 SCO", command=self.on_dry_run)
-        self.btn_dryrun.pack(side="left", padx=4)
-        self.btn_refetch = ttk.Button(btn_frm, text="重抓 SCO", command=self.on_refetch_scos)
-        self.btn_refetch.pack(side="left", padx=4)
-        self.btn_stop = ttk.Button(btn_frm, text="⏹ 停止", command=self.on_stop, state="disabled")
-        self.btn_stop.pack(side="left", padx=4)
+        # ---- 功能面板：挂时长 / 自动答题 分开 ----
+        self.notebook = ttk.Notebook(self.root)
+        self.notebook.pack(fill="x", padx=8, pady=4)
 
-        # ---- 进度 ----
+        # ===== Tab 1：挂时长 =====
+        tab_time = ttk.Frame(self.notebook, padding=8)
+        self.notebook.add(tab_time, text="⏱ 挂时长")
+
+        r4 = ttk.Frame(tab_time); r4.pack(fill="x", pady=2)
+        ttk.Label(r4, text="每 SCO 停留(秒):").pack(side="left")
+        self.entry_wait = ttk.Entry(r4, width=6)
+        self.entry_wait.insert(0, "90")
+        self.entry_wait.pack(side="left", padx=4)
+        ttk.Label(r4, text="抖动(秒):").pack(side="left", padx=(12, 0))
+        self.entry_jitter = ttk.Spinbox(r4, from_=0, to=120, width=5, increment=1)
+        self.entry_jitter.set(5)
+        self.entry_jitter.pack(side="left", padx=4)
+        ttk.Label(r4, text="并发:").pack(side="left", padx=(12, 0))
+        self.entry_workers = ttk.Entry(r4, width=4)
+        self.entry_workers.insert(0, "2")
+        self.entry_workers.pack(side="left", padx=4)
+
+        r5 = ttk.Frame(tab_time); r5.pack(fill="x", pady=(8, 0))
+        self.btn_start = ttk.Button(r5, text="▶ 开始挂机", command=self.on_start)
+        self.btn_start.pack(side="left", padx=4)
+        self.btn_dryrun = ttk.Button(r5, text="列出 SCO", command=self.on_dry_run)
+        self.btn_dryrun.pack(side="left", padx=4)
+        self.btn_refetch = ttk.Button(r5, text="重抓 SCO", command=self.on_refetch_scos)
+        self.btn_refetch.pack(side="left", padx=4)
+
+        # ===== Tab 2：自动答题 =====
+        tab_fill = ttk.Frame(self.notebook, padding=8)
+        self.notebook.add(tab_fill, text="📝 自动答题")
+
+        r6 = ttk.Frame(tab_fill); r6.pack(fill="x", pady=2)
+        ttk.Label(r6, text="正确率(%):").pack(side="left")
+        self.entry_accuracy = ttk.Entry(r6, width=6)
+        self.entry_accuracy.insert(0, "100")
+        self.entry_accuracy.pack(side="left", padx=4)
+        ttk.Label(r6, text="答对题数 = floor(题数 × 正确率)，其余随机改错",
+                  foreground="gray").pack(side="left", padx=6)
+
+        r7 = ttk.Frame(tab_fill); r7.pack(fill="x", pady=(8, 0))
+        self.btn_solve = ttk.Button(r7, text="📝 开始自动答题", command=self.on_solve)
+        self.btn_solve.pack(side="left", padx=4)
+        ttk.Label(r7, text="浏览器零点击：只加载课件并注入答题脚本",
+                  foreground="gray").pack(side="left", padx=6)
+
+        # ---- 进度 / 停止（共用）----
         prog_frm = ttk.Frame(self.root, padding=4)
         prog_frm.pack(fill="x", padx=8)
         self.progress = ttk.Progressbar(prog_frm, mode="determinate")
         self.progress.pack(fill="x")
-        self.lbl_status = ttk.Label(prog_frm, text="就绪", foreground="#666")
-        self.lbl_status.pack(anchor="w", pady=2)
+        st_row = ttk.Frame(prog_frm); st_row.pack(fill="x", pady=2)
+        self.lbl_status = ttk.Label(st_row, text="就绪", foreground="#666")
+        self.lbl_status.pack(side="left")
+        self.btn_stop = ttk.Button(st_row, text="⏹ 停止", command=self.on_stop, state="disabled")
+        self.btn_stop.pack(side="right")
 
         # ---- 日志 ----
         log_frm = ttk.LabelFrame(self.root, text="③ 日志", padding=4)
         log_frm.pack(fill="both", expand=True, padx=8, pady=4)
-        self.txt_log = scrolledtext.ScrolledText(log_frm, height=18,
+        self.txt_log = scrolledtext.ScrolledText(log_frm, height=14,
                                                  font=("Consolas", 9))
         self.txt_log.pack(fill="both", expand=True)
 
@@ -926,7 +1572,9 @@ class App:
         cid = int(self.entry_cid.get().strip() or 294)
         wait = float(self.entry_wait.get().strip() or 90)
         jitter = float(self.entry_jitter.get().strip() or 0)
-        workers = int(self.entry_workers.get().strip() or 2)
+        workers = 1
+        if self.entry_workers.get().strip() not in ("", "1"):
+            self.log("[!] 同一账号并发会被平台判定为“多端学习/刷课”，已强制串行（workers=1）")
         cookie = self.entry_cookie.get().strip()
 
         scos = self._resolve_scos()
@@ -936,6 +1584,7 @@ class App:
 
         self.stop_flag.clear()
         self.btn_start.config(state="disabled")
+        self.btn_solve.config(state="disabled")
         self.btn_stop.config(state="normal")
         self.progress.config(maximum=len(scos), value=0)
         self._set_status(f"开始挂机：{len(scos)} 个 SCO")
@@ -949,36 +1598,58 @@ class App:
 
     def _run_workers(self, scos, cid, classid, wait, jitter, workers, cookie):
         log = self.log
-        log(f"[*] 共 {len(scos)} 个 SCO，wait={wait}s，workers={workers}")
-        lock = threading.Lock()
+        log(f"[*] 共 {len(scos)} 个 SCO，wait={wait}s（同账号串行执行，避免并发被判多端/刷课）")
         state = {"done": 0, "sec": 0, "ok": 0, "fail": 0}
         t0 = time.time()
 
-        def worker(idx_sco):
-            idx, scoid = idx_sco
-            if self.stop_flag.is_set():
-                return None
-            s = make_session(cookie)
-            c = Client(s, self.uid, cid, classid)
-            try:
-                _, sec = c.process_sco(scoid, wait=wait, log=log)
-                with lock:
-                    state["done"] += 1
-                    state["sec"] += sec
-                    state["ok"] += 1
-                    log(f"[{state['done']:>3}/{len(scos)}] ✅ {scoid[:28]}…  +{sec}s")
-                    self.root.after(0, lambda: self.progress.config(value=state["done"]))
-                return True
-            except Exception as e:
-                with lock:
-                    state["done"] += 1
-                    state["fail"] += 1
-                    log(f"[{state['done']:>3}/{len(scos)}] ❌ {scoid[:28]}…  {e}")
-                    self.root.after(0, lambda: self.progress.config(value=state["done"]))
-                return False
+        # 全程复用同一个 Session，避免同一账号出现大量独立会话
+        c = Client(make_session(cookie), self.uid, cid, classid)
 
-        with ThreadPoolExecutor(max_workers=workers) as ex:
-            list(ex.map(worker, enumerate(scos)))
+        # 预热：像浏览器一样先加载一次课程页，建立正常的页面会话
+        try:
+            c.s.get(f"{BASE}/student/StudyCourse.aspx?cid={cid}&classid={classid}"
+                    f"&sco={scos[0]}", timeout=30)
+            log("[*] 已加载课程页面（预热会话）")
+        except Exception as e:
+            log(f"[!] 课程页面预热失败（继续执行）: {e}")
+
+        for idx, scoid in enumerate(scos, 1):
+            if self.stop_flag.is_set():
+                log("[!] 已停止，跳过剩余 SCO")
+                break
+            try:
+                _, sec = c.process_sco(scoid, wait=wait, jitter=jitter, log=log)
+                state["done"] += 1
+                state["sec"] += sec
+                state["ok"] += 1
+                log(f"[{idx:>3}/{len(scos)}] ✅ {scoid[:28]}…  +{sec}s")
+            except AccountLocked as e:
+                state["done"] += 1
+                state["fail"] += 1
+                log(f"[{idx:>3}/{len(scos)}] ⛔ {scoid[:28]}…  {e}")
+                log("[!] 账号已被风控锁定，立即停止，避免继续加重")
+                self.stop_flag.set()
+                break
+            except CaptchaRequired as e:
+                state["done"] += 1
+                state["fail"] += 1
+                log(f"[{idx:>3}/{len(scos)}] ⛔ {scoid[:28]}…  {e}")
+                log("[!] 触发滑块验证，立即停止，请过一段时间再试")
+                self.stop_flag.set()
+                break
+            except Exception as e:
+                state["done"] += 1
+                state["fail"] += 1
+                log(f"[{idx:>3}/{len(scos)}] ❌ {scoid[:28]}…  {e}")
+            self.root.after(0, lambda v=state["done"]: self.progress.config(value=v))
+            if idx < len(scos) and not self.stop_flag.is_set():
+                time.sleep(random.uniform(3.0, 8.0))
+
+        # 正常退出学习：与网页一致，清掉“待验证”状态
+        try:
+            c.post(action="removeNoCaptcha", uid=self.uid, nocache=random.random())
+        except Exception:
+            pass
 
         dt = time.time() - t0
         log(f"\n===== 完成 =====")
@@ -986,8 +1657,58 @@ class App:
         log(f"服务器累计 +{state['sec']}s（{state['sec']/60:.1f} 分钟）")
         log(f"实际耗时 {dt:.1f}s")
         self.root.after(0, lambda: self.btn_start.config(state="normal"))
+        self.root.after(0, lambda: self.btn_solve.config(state="normal"))
         self.root.after(0, lambda: self.btn_stop.config(state="disabled"))
-        self.root.after(0, lambda: self._set_status("完成"))
+        self.root.after(0, lambda: self._set_status(
+            "已停止" if self.stop_flag.is_set() else "完成"))
+
+    def on_solve(self):
+        cookie = self.entry_cookie.get().strip()
+        if not cookie:
+            messagebox.showwarning("提示", "请先获取 Cookie（浏览器登录或读取本地 Cookie）")
+            return
+        cid = int(self.entry_cid.get().strip() or 294)
+        classid = int(self.entry_classid.get().strip() or 788564)
+        try:
+            accuracy = int(float(self.entry_accuracy.get().strip() or 100))
+        except Exception:
+            accuracy = 100
+        accuracy = max(0, min(100, accuracy))
+
+        if not self.course_scos:
+            messagebox.showwarning("提示", "请先点「验证登录」抓取当前课程的 SCO 列表，避免用内置的旧教材列表")
+            return
+        scos = self._resolve_scos()
+        if not scos:
+            messagebox.showwarning("提示", "SCO 列表为空")
+            return
+
+        self.stop_flag.clear()
+        self.btn_solve.config(state="disabled")
+        self.btn_start.config(state="disabled")
+        self.btn_stop.config(state="normal")
+        self.progress.config(maximum=len(scos), value=0)
+        self._set_status(f"自动答题：{len(scos)} 个 SCO，正确率 {accuracy}%")
+
+        threading.Thread(
+            target=self._run_solve,
+            args=(scos, cid, classid, accuracy, cookie),
+            daemon=True,
+        ).start()
+
+    def _run_solve(self, scos, cid, classid, accuracy, cookie):
+        try:
+            playwright_solve_answers(scos, cid, classid, accuracy, cookie,
+                                     self.log, self.stop_flag)
+        except Exception as e:
+            self.log(f"[!] 自动答题异常: {e}")
+            traceback.print_exc()
+        finally:
+            self.root.after(0, lambda: self.btn_solve.config(state="normal"))
+            self.root.after(0, lambda: self.btn_start.config(state="normal"))
+            self.root.after(0, lambda: self.btn_stop.config(state="disabled"))
+            self.root.after(0, lambda: self._set_status(
+                "已停止" if self.stop_flag.is_set() else "答题完成"))
 
     def on_stop(self):
         self.stop_flag.set()
