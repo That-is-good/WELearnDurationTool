@@ -208,7 +208,10 @@ def parse_cookie_string(s: str) -> dict:
         if not pair or "=" not in pair:
             continue
         k, v = pair.split("=", 1)
-        out[k.strip()] = v.strip()
+        k = k.strip()
+        # 同名 cookie 保留第一个（cookies.json 里 welearn 的排在 sso 前面）
+        if k and k not in out:
+            out[k] = v.strip()
     return out
 
 
@@ -219,8 +222,25 @@ def load_cookie_from_file():
         try:
             with open(COOKIE_JSON_FILE, encoding="utf-8") as f:
                 arr = json.load(f)
-            parts = [f"{c['name']}={c['value']}" for c in arr
-                     if ".sflep.com" in (c.get("domain") or "")]
+
+            def _build(dom_ok):
+                seen, parts = set(), []
+                for c in arr:
+                    name = c.get("name")
+                    if not name or not c.get("value"):
+                        continue
+                    if not dom_ok(c.get("domain") or ""):
+                        continue
+                    if name in seen:
+                        continue
+                    seen.add(name)
+                    parts.append(f"{name}={c['value']}")
+                return parts
+
+            # 只取 welearn 域的 cookie；sso 域的 acw_tc 同名会让服务端拿到错误值
+            parts = _build(lambda d: "welearn.sflep.com" in d)
+            if not parts:
+                parts = _build(lambda d: ".sflep.com" in d)
             if parts:
                 return "; ".join(parts), COOKIE_JSON_FILE
         except Exception:
@@ -274,7 +294,18 @@ def make_session(cookie_string: str) -> requests.Session:
         "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
     })
     if cookie_string:
-        s.headers["Cookie"] = cookie_string
+        # 同名 cookie 去重（保留第一个），避免不同域的同名值互相覆盖导致掉登录
+        seen, parts = set(), []
+        for item in cookie_string.split(";"):
+            item = item.strip()
+            if not item or "=" not in item:
+                continue
+            name = item.split("=", 1)[0].strip()
+            if not name or name in seen:
+                continue
+            seen.add(name)
+            parts.append(item)
+        s.headers["Cookie"] = "; ".join(parts)
     return s
 
 
@@ -344,6 +375,76 @@ def detect_user_context(session, cid: int = 294) -> dict:
         if result["uid"] and result["classid"]:
             break
     return result if result["uid"] else None
+
+
+def discover_shell_url(session, cid: int, classid: int = 0):
+    """从课程信息页解析真实「学习入口」。
+
+    不同课程的学习外壳不同（如 /student/StudyCourse.aspx 或 /Course/xxx.aspx），
+    这里不写死，优先从 courseinfo.aspx 的「开始学习」链接里取。
+    取不到返回 None，由调用方回退。
+    """
+    try:
+        # course/courseinfo.aspx 会重定向到 student/course_info.aspx；
+        # 直接请求带 classid 的后者，携带登录态更稳定。
+        r = session.get(
+            f"{BASE}/student/course_info.aspx?cid={cid}&classid={classid}",
+            timeout=30,
+        )
+        r.raise_for_status()
+        html = r.text or ""
+        # 有些课程 courseinfo 会直接 302 到学习外壳
+        final = r.url or ""
+        if (re.search(r"(?:StudyCourse\.aspx|/Course/[^/\\]+\.aspx)", final, re.I)
+                and "cid=" in final):
+            return final
+    except Exception:
+        return None
+
+    cands = []
+    # href / location.href / window.open(...) 里的地址
+    for m in re.finditer(
+        r"""(?:href|location\.href|window\.open\s*\()\s*[=:(]?\s*['"]([^'"]+)['"]""",
+        html, re.I,
+    ):
+        cands.append(m.group(1))
+    # 任意引号内、看起来像学习外壳的地址
+    for m in re.finditer(
+        r"""['"]([^'"]*(?:StudyCourse\.aspx|/Course/[^'"]+\.aspx)[^'"]*)['"]""",
+        html, re.I,
+    ):
+        cands.append(m.group(1))
+
+    fallback = None
+    for u in cands:
+        u = u.replace("&amp;", "&").strip()
+        if not re.search(r"(?:StudyCourse\.aspx|/Course/[^/\\]+\.aspx)", u, re.I):
+            continue
+        if not any(k in u for k in ("cid=", "classid=", "courseid=")):
+            continue
+        if u.startswith("//"):
+            u = "https:" + u
+        elif u.startswith("/"):
+            u = BASE + u
+        elif not u.lower().startswith("http"):
+            u = BASE + "/" + u
+        if f"cid={cid}" in u or (classid and f"classid={classid}" in u):
+            return u
+        if fallback is None:
+            fallback = u
+    return fallback
+
+
+def _with_query(url: str, **params) -> str:
+    """在不破坏原 query / hash 的前提下，覆盖或追加参数。"""
+    from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode
+    parts = urlsplit(url)
+    q = dict(parse_qsl(parts.query, keep_blank_values=True))
+    for k, v in params.items():
+        if v is not None:
+            q[k] = str(v)
+    return urlunsplit((parts.scheme, parts.netloc, parts.path,
+                       urlencode(q), parts.fragment))
 
 
 class AccountLocked(Exception):
@@ -560,6 +661,9 @@ class Client:
             total_li = len(re.findall(r'liSCO_', html))
             _log(f"[.] {url.split('?')[0].split('/')[-1]}  "
                  f"len={len(html)}  liSCO_×{total_li}")
+            final = (r.url or "").lower()
+            if total_li == 0 and "course/courseinfo.aspx" in final:
+                _log("[!] 被重定向到课程介绍页：通常是未选这门课，或 classid 与 cid 不匹配")
             if total_li == 0:
                 continue
 
@@ -1037,7 +1141,71 @@ def _ensure_sco(page, frame, target_id, log=None, timeout=25):
     return False
 
 
-def playwright_solve_answers(scos, cid, classid, accuracy, cookie, log, stop_flag):
+# 在已登录的浏览器里扫描 courseinfo 页面，找真实学习入口。
+# 很多课程入口是 JS 里拼出来的，HTTP 抓源码不一定能拿到，这里直接读 DOM + outerHTML。
+SHELL_SCAN_JS = r"""
+() => {
+  const out = [];
+  const push = (v) => { if (v) out.push(String(v)); };
+  document.querySelectorAll('a[href]').forEach(a => push(a.getAttribute('href')));
+  document.querySelectorAll('[onclick]').forEach(a => push(a.getAttribute('onclick')));
+  document.querySelectorAll('[data-url],[data-href],[data-src]').forEach(a => {
+    push(a.getAttribute('data-url'));
+    push(a.getAttribute('data-href'));
+    push(a.getAttribute('data-src'));
+  });
+  const html = document.documentElement.outerHTML;
+  const re = /["']([^"']*(?:StudyCourse\.aspx|\/Course\/[^"']+\.aspx)[^"']*)["']/g;
+  let m; while ((m = re.exec(html))) push(m[1]);
+  return out.slice(0, 300);
+}
+"""
+
+
+def _discover_shell_in_browser(page, cid, classid, log=None):
+    """在浏览器里打开 courseinfo，扫描 DOM/脚本，返回真实学习入口 URL。"""
+    try:
+        page.goto(f"{BASE}/student/course_info.aspx?cid={cid}&classid={classid}",
+                  wait_until="domcontentloaded", timeout=60000)
+        page.wait_for_timeout(1800)
+        cands = page.evaluate(SHELL_SCAN_JS) or []
+    except Exception as e:
+        if log:
+            log(f"[debug] 入口扫描失败: {e}")
+        return None
+
+    fallback = None
+    for raw in cands:
+        u = str(raw).replace("&amp;", "&").strip()
+        m = re.search(
+            r"""[^'"\s]*(?:StudyCourse\.aspx|/Course/[^/'"\s]+\.aspx)[^'"\s]*""",
+            u, re.I,
+        )
+        if not m:
+            continue
+        u = m.group(0)
+        if not any(k in u for k in ("cid=", "classid=", "courseid=")):
+            continue
+        if u.startswith("//"):
+            u = "https:" + u
+        elif u.startswith("/"):
+            u = BASE + u
+        elif not u.lower().startswith("http"):
+            u = BASE + "/" + u
+        # 优先匹配当前 cid / classid，避免误取同一页面上的其他课程入口
+        if f"cid={cid}" in u or (classid and f"classid={classid}" in u):
+            return u
+        if fallback is None:
+            fallback = u
+    if fallback:
+        return fallback
+    if log:
+        log(f"[debug] 入口候选 {len(cands)} 个，未匹配到学习入口")
+    return None
+
+
+def playwright_solve_answers(scos, cid, classid, accuracy, cookie, log, stop_flag,
+                             shell_url=None):
     """零交互答题：逐 SCO 打开课程页，把答题脚本注入课件 iframe，提交后翻下一 SCO。"""
     try:
         from playwright.sync_api import sync_playwright
@@ -1079,9 +1247,18 @@ def playwright_solve_answers(scos, cid, classid, accuracy, cookie, log, stop_fla
 
             page.on("request", on_request)
 
-            # 只加载一次课程页，后续 SCO 全部在课程 SPA 内部切换
-            first_url = (f"{BASE}/student/StudyCourse.aspx?cid={cid}"
-                         f"&classid={classid}&sco={scos[0]}")
+            # 只加载一次学习外壳页；不同课程外壳不同，URL 来自自动发现或手动填写
+            from urllib.parse import urlsplit
+            shell = shell_url or ""
+            if not shell:
+                shell = _discover_shell_in_browser(page, cid, classid, log) or ""
+                if shell:
+                    log(f"[*] 自动发现学习入口：{shell}")
+            if not shell:
+                log("[*] 未发现学习入口，使用默认 StudyCourse.aspx")
+                shell = f"{BASE}/student/StudyCourse.aspx"
+            shell_path = urlsplit(shell).path or "/student/StudyCourse.aspx"
+            first_url = _with_query(shell, cid=cid, classid=classid, sco=scos[0])
             page.goto(first_url, wait_until="domcontentloaded", timeout=60000)
             frame = _wait_book_frame(page)
             if frame is None:
@@ -1098,7 +1275,7 @@ def playwright_solve_answers(scos, cid, classid, accuracy, cookie, log, stop_fla
                 target = sco[5:] if sco.upper().startswith("ITEM-") else sco
                 try:
                     # 用户手动操作可能把页面切走，检测到就回到课程页
-                    if "StudyCourse.aspx" not in page.url:
+                    if shell_path not in page.url:
                         log("[!] 页面被切走，重新打开课程页")
                         page.goto(first_url, wait_until="domcontentloaded", timeout=60000)
                         frame = None
@@ -1226,7 +1403,7 @@ class App:
     def __init__(self, root):
         self.root = root
         root.title("WELearn 挂时长工具")
-        root.geometry("880x680")
+        root.geometry("880x880")
 
         self.log_queue = queue.Queue()
         self.stop_flag = threading.Event()
@@ -1244,7 +1421,7 @@ class App:
     # ---------------- UI ----------------
     def _build_ui(self):
         # ---- 顶部：登录（时长 / 答题共用）----
-        login_frm = ttk.LabelFrame(self.root, text="① 登录", padding=8)
+        login_frm = ttk.LabelFrame(self.root, text="① 登录主账号", padding=8)
         login_frm.pack(fill="x", padx=8, pady=4)
 
         r1 = ttk.Frame(login_frm); r1.pack(fill="x", pady=2)
@@ -1287,11 +1464,25 @@ class App:
         self.entry_classid.insert(0, "788564")
         self.entry_classid.pack(side="left", padx=4)
 
-        ttk.Label(r3, text="用户 ID:").pack(side="left", padx=(12, 0))
-        self.entry_uid = ttk.Entry(r3, width=10)
+        # SCO 与课程绑定，按钮放在课程参数里，两种模式共用
+        r3b = ttk.Frame(common_frm); r3b.pack(fill="x", pady=(6, 0))
+        self.btn_dryrun = ttk.Button(r3b, text="列出 SCO", command=self.on_dry_run)
+        self.btn_dryrun.pack(side="left", padx=4)
+        self.btn_refetch = ttk.Button(r3b, text="重抓 SCO", command=self.on_refetch_scos)
+        self.btn_refetch.pack(side="left", padx=4)
+        ttk.Label(r3b, text="（挂时长 / 自动答题共用同一份 SCO 列表）",
+                  foreground="gray").pack(side="left", padx=6)
+
+        # ---- 用户参数（与课程分开）----
+        user_frm = ttk.LabelFrame(self.root, text="③ 目标用户参数", padding=8)
+        user_frm.pack(fill="x", padx=8, pady=4)
+
+        r3c = ttk.Frame(user_frm); r3c.pack(fill="x", pady=2)
+        ttk.Label(r3c, text="用户 ID:").pack(side="left")
+        self.entry_uid = ttk.Entry(r3c, width=10)
         self.entry_uid.pack(side="left", padx=4)
-        ttk.Label(r3, text="(留空自动探测)", foreground="gray").pack(side="left")
-        self.btn_probe = ttk.Button(r3, text="探测 uid", command=self.on_probe_uid)
+        ttk.Label(r3c, text="(留空自动探测)", foreground="gray").pack(side="left")
+        self.btn_probe = ttk.Button(r3c, text="探测主用户 uid", command=self.on_probe_uid)
         self.btn_probe.pack(side="left", padx=8)
 
         # ---- 功能面板：挂时长 / 自动答题 分开 ----
@@ -1319,13 +1510,9 @@ class App:
         r5 = ttk.Frame(tab_time); r5.pack(fill="x", pady=(8, 0))
         self.btn_start = ttk.Button(r5, text="▶ 开始挂机", command=self.on_start)
         self.btn_start.pack(side="left", padx=4)
-        self.btn_dryrun = ttk.Button(r5, text="列出 SCO", command=self.on_dry_run)
-        self.btn_dryrun.pack(side="left", padx=4)
-        self.btn_refetch = ttk.Button(r5, text="重抓 SCO", command=self.on_refetch_scos)
-        self.btn_refetch.pack(side="left", padx=4)
 
         acc_frm = ttk.Frame(tab_time); acc_frm.pack(fill="x", pady=(8, 0))
-        ttk.Label(acc_frm, text="多账号 Cookie（每行一个，留空则用上方 Cookie；账号之间并发，账号内部串行）",
+        ttk.Label(acc_frm, text="多账号 Cookie（每行一个）",
                   foreground="gray").pack(anchor="w")
         self.txt_accounts = tk.Text(acc_frm, height=3, font=("Consolas", 9))
         self.txt_accounts.pack(fill="x", pady=2)
@@ -1348,6 +1535,13 @@ class App:
         ttk.Label(r7, text="浏览器零点击：只加载课件并注入答题脚本",
                   foreground="gray").pack(side="left", padx=6)
 
+        r8 = ttk.Frame(tab_fill); r8.pack(fill="x", pady=(6, 0))
+        ttk.Label(r8, text="学习入口:").pack(side="left")
+        self.entry_shell = ttk.Entry(r8)
+        self.entry_shell.pack(side="left", fill="x", expand=True, padx=4)
+        ttk.Label(r8, text="留空自动发现（不同课程入口不同）",
+                  foreground="gray").pack(side="left")
+
         # ---- 进度 / 停止（共用）----
         prog_frm = ttk.Frame(self.root, padding=4)
         prog_frm.pack(fill="x", padx=8)
@@ -1360,7 +1554,7 @@ class App:
         self.btn_stop.pack(side="right")
 
         # ---- 日志 ----
-        log_frm = ttk.LabelFrame(self.root, text="③ 日志", padding=4)
+        log_frm = ttk.LabelFrame(self.root, text="日志", padding=4)
         log_frm.pack(fill="both", expand=True, padx=8, pady=4)
         self.txt_log = scrolledtext.ScrolledText(log_frm, height=14,
                                                  font=("Consolas", 9))
@@ -1559,52 +1753,31 @@ class App:
             self.log("    " + s)
 
     def on_start(self):
-        if not self.session:
-            messagebox.showwarning("提示", "请先验证登录")
+        target_uid = self.entry_uid.get().strip();
+
+        if not target_uid:
+            messagebox.showwarning("提示", "请输入目标uid！")
             return
         cid = int(self.entry_cid.get().strip() or 294)
-        self.classid = int(self.entry_classid.get().strip() or 788564)
+        self.classid = int(self.entry_classid.get().strip() or 0)
 
-        # 多账号：每行一个 cookie；为空则退回上方单个 Cookie
         raw = self.txt_accounts.get("1.0", "end").strip()
         cookies = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+        cookies.append(self.entry_cookie.get().strip());
         if not cookies:
-            cookie = self.entry_cookie.get().strip()
-            if not cookie:
-                messagebox.showwarning("提示", "请先获取 Cookie")
-                return
-            cookies = [cookie]
-
-        # 单账号才使用「用户 ID」输入框；多账号各自自动探测
-        if len(cookies) == 1:
-            uid = self.entry_uid.get().strip()
-            if not uid:
-                self.log("[*] uid 为空，自动探测 ...")
-                ctx = detect_user_context(self.session, cid)
-                if not ctx:
-                    messagebox.showerror("错误", "无法探测 uid，请手动填写")
-                    return
-                self.uid = ctx["uid"]
-                self.entry_uid.insert(0, str(self.uid))
-            else:
-                self.uid = int(uid)
-        else:
-            self.uid = 0
-
+            messagebox.showwarning("提示", "请先获取 Cookie")
+            return
+        
         wait = float(self.entry_wait.get().strip() or 90)
         jitter = float(self.entry_jitter.get().strip() or 0)
         try:
             workers = int(self.entry_workers.get().strip() or 1)
         except Exception:
             workers = 1
-        if len(cookies) == 1:
-            # 同账号并发会被判定为“多端学习/刷课”
-            if workers != 1:
-                self.log("[!] 同一账号并发会被判定为“多端学习/刷课”，已强制串行（workers=1）")
-            workers = 1
-        else:
-            workers = max(1, min(workers, len(cookies)))
-            self.log(f"[*] 多账号模式：{len(cookies)} 个账号，同时运行 {workers} 个")
+        if len(cookies) < workers:
+            self.log("[!] 并发数大于cookie数，同一账号并发会被判定为“多端学习/刷课”")
+            workers = len(cookies)
+        self.log(f"[*] {len(cookies)} 个账号，同时运行 {workers} 个")
 
         scos = self._resolve_scos()
         if not scos:
@@ -1615,45 +1788,32 @@ class App:
         self.btn_start.config(state="disabled")
         self.btn_solve.config(state="disabled")
         self.btn_stop.config(state="normal")
-        self.progress.config(maximum=len(scos) * len(cookies), value=0)
-        self._set_status(f"开始挂机：{len(cookies)} 账号 × {len(scos)} SCO")
+        self.progress.config(maximum=len(scos) * workers, value=0)
+        self._set_status(f"开始挂机：{workers} 账号 × {len(scos)} SCO")
 
         self.worker_thread = threading.Thread(
             target=self._run_workers,
-            args=(scos, cid, self.classid, wait, jitter, workers, cookies),
+            args=(scos, cid, self.classid, wait, jitter, workers, cookies, target_uid),
             daemon=True,
         )
         self.worker_thread.start()
 
-    def _run_workers(self, scos, cid, classid, wait, jitter, workers, cookies):
+    def _run_workers(self, scos, cid, classid, wait, jitter, workers, cookies, target_uid):
         log = self.log
-        total = len(scos) * len(cookies)
-        log(f"[*] {len(cookies)} 个账号 × {len(scos)} 个 SCO，账号内串行，wait={wait}s")
+        total = len(scos) * workers
         state = {"done": 0, "sec": 0, "ok": 0, "fail": 0}
         lock = threading.Lock()
         t0 = time.time()
 
-        def run_account(index, cookie):
+        def run_account(index, cookie, target_uid):
             tag = f"账号{index + 1}"
 
-            # 每个账号独立 Session / uid（多账号各自的 uid 不相同）
             try:
                 s = make_session(cookie)
-                ctx = detect_user_context(s, cid) or {}
-                uid = (self.uid if (len(cookies) == 1 and self.uid)
-                       else int(ctx.get("uid") or 0))
-                acid = int(ctx.get("classid") or classid)
-                if not uid:
-                    with lock:
-                        state["done"] += len(scos)
-                        state["fail"] += len(scos)
-                    log(f"[{tag}] ❌ 无法探测 uid，跳过该账号")
-                    return
-                log(f"[{tag}] 登录态就绪 uid={uid} classid={acid}")
-                c = Client(s, uid, cid, acid)
+                c = Client(s, target_uid, cid, classid)
                 # 预热：像浏览器一样先加载一次课程页
                 try:
-                    c.s.get(f"{BASE}/student/StudyCourse.aspx?cid={cid}&classid={acid}"
+                    c.s.get(f"{BASE}/student/StudyCourse.aspx?cid={cid}&classid={classid}"
                             f"&sco={scos[0]}", timeout=30)
                 except Exception as e:
                     log(f"[{tag}] 预热失败（继续）: {e}")
@@ -1702,16 +1862,13 @@ class App:
 
             # 正常退出学习：与网页一致，清掉“待验证”状态
             try:
-                c.post(action="removeNoCaptcha", uid=uid, nocache=random.random())
+                c.post(action="removeNoCaptcha", uid=target_uid, nocache=random.random())
             except Exception:
                 pass
 
         try:
-            if len(cookies) == 1:
-                run_account(0, cookies[0])
-            else:
-                with ThreadPoolExecutor(max_workers=workers) as ex:
-                    list(ex.map(lambda p: run_account(p[0], p[1]), enumerate(cookies)))
+            with ThreadPoolExecutor(max_workers=workers) as ex:
+                list(ex.map(lambda p: run_account(p[0], p[1], target_uid), enumerate(cookies)))
         finally:
             dt = time.time() - t0
             log(f"\n===== 完成 =====")
@@ -1745,6 +1902,8 @@ class App:
             messagebox.showwarning("提示", "SCO 列表为空")
             return
 
+        shell = self.entry_shell.get().strip()
+
         self.stop_flag.clear()
         self.btn_solve.config(state="disabled")
         self.btn_start.config(state="disabled")
@@ -1754,14 +1913,19 @@ class App:
 
         threading.Thread(
             target=self._run_solve,
-            args=(scos, cid, classid, accuracy, cookie),
+            args=(scos, cid, classid, accuracy, cookie, shell),
             daemon=True,
         ).start()
 
-    def _run_solve(self, scos, cid, classid, accuracy, cookie):
+    def _run_solve(self, scos, cid, classid, accuracy, cookie, shell):
         try:
+            # 未手动指定时，先尝试轻量 HTTP 解析；失败则交给浏览器扫描
+            if not shell:
+                shell = discover_shell_url(make_session(cookie), cid, classid) or ""
+                if shell:
+                    self.log(f"[*] 自动发现学习入口：{shell}")
             playwright_solve_answers(scos, cid, classid, accuracy, cookie,
-                                     self.log, self.stop_flag)
+                                     self.log, self.stop_flag, shell_url=shell or None)
         except Exception as e:
             self.log(f"[!] 自动答题异常: {e}")
             traceback.print_exc()
